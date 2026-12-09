@@ -1,0 +1,39 @@
+name: External API connectivity check
+on:
+  push:
+    branches: [gpu-relay-readonly-check]
+    paths: ['.github/workflows/relay-connectivity.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Read-only HTTPS diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error, socket
+          urls = [
+            "https://huggingface.co/api/spaces/RioShiina/LTX-2.5",
+            "https://rioshiina-ltx-2-5.hf.space/gradio_api/info",
+          ]
+          failures = 0
+          for url in urls:
+            try:
+              req = urllib.request.Request(url, headers={"Accept":"application/json","User-Agent":"relay-connectivity-check"})
+              with urllib.request.urlopen(req, timeout=20) as response:
+                data = json.load(response)
+                print("HTTP", response.status, url, flush=True)
+                if "named_endpoints" in data:
+                  print("Endpoints:", sorted(data["named_endpoints"]), flush=True)
+                else:
+                  print("Space:", data.get("id"), "Runtime:", data.get("runtime", {}).get("stage"), flush=True)
+            except Exception as exc:
+              failures += 1
+              print(type(exc).__name__, str(exc)[:250], flush=True)
+          if failures:
+            raise SystemExit(1)
+          PY
