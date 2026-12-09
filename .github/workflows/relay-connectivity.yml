@@ -10,45 +10,54 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Inspect public API and pinned revision without GPU generation
+      - name: Read current model input contract
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, re, urllib.request
-          base = "https://huggingface.co"
+          import json, re, urllib.request, urllib.error
+          hub = "https://huggingface.co"
           space = "RioShiina/LTX-2.5"
           host = "https://rioshiina-ltx-2-5.hf.space"
-          def get(url):
-              req = urllib.request.Request(url, headers={"User-Agent":"relay-schema-audit"})
-              with urllib.request.urlopen(req, timeout=20) as r:
-                  return r.read(3000000)
-          info = json.loads(get(base + "/api/spaces/" + space))
-          sha = info.get("sha", "")
-          if not re.fullmatch("[0-9a-f]{40}", sha):
-              raise SystemExit("Missing revision")
-          print("AUDIT_REVISION", sha)
-          print("AUDIT_RUNTIME", info.get("runtime",{}).get("stage"), info.get("runtime",{}).get("hardware"))
-          api = json.loads(get(host + "/gradio_api/info"))
-          for k in ["/get_task_list", "/run", "/get_task_status"]:
-              print("AUDIT_ENDPOINT", k, [p.get("parameter_name") for p in api["named_endpoints"][k]["parameters"]])
-          paths = [x["rfilename"] for x in info.get("siblings",[]) if "rfilename" in x]
-          print("AUDIT_PYTHON_PATHS", [p for p in paths if p.endswith(".py")][:60])
-          for p in paths:
-              if not re.fullmatch(r"[A-Za-z0-9_./-]+\.py", p) or not ("app" in p.lower() or "api" in p.lower() or "task" in p.lower() or "gpu" in p.lower()):
-                  continue
-              if ".." in p.split("/"):
-                  continue
+          def req(url, data=None):
+              hdr={"User-Agent":"relay-contract-check","Accept":"application/json"}
+              if data is not None:
+                  hdr["Content-Type"]="application/json"
+                  data=json.dumps(data).encode()
+              with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=hdr), timeout=20) as r:
+                  return r.read(3000000).decode("utf-8")
+          meta=json.loads(req(hub+"/api/spaces/"+space))
+          sha=meta.get("sha","")
+          if not re.fullmatch("[a-f0-9]{40}",sha): raise SystemExit("Missing revision")
+          print("CONTRACT_SHA",sha)
+          ep=json.loads(req(host+"/gradio_api/info"))["named_endpoints"]
+          assert [p["parameter_name"] for p in ep["/get_task_list"]["parameters"]]==[]
+          receipt=json.loads(req(host+"/gradio_api/call/get_task_list",{"data":[]}))
+          eid=receipt["event_id"]
+          assert re.fullmatch("[a-f0-9-]{16,128}",eid)
+          raw=req(host+"/gradio_api/call/get_task_list/"+eid)
+          event=None
+          for line in raw.splitlines():
+              if line.startswith("event:"):
+                  event=line[6:].strip()
+              if event=="complete" and line.startswith("data:"):
+                  data=json.loads(line[5:])
+                  if isinstance(data,list) and len(data)==1:
+                      data=data[0]
+                  if isinstance(data,str):
+                      data=json.loads(data)
+                  print("CONTRACT_TASKS",json.dumps(data,ensure_ascii=True)[:16000])
+          for path in ["mcp_tools/run.py","mcp_tools/tool_handlers.py","mcp_tools/common.py","core/generation_logic.py","core/pipelines/workflow_executor.py","ui/shared/flf2v/ltx2_5_flf2v_logic.py"]:
               try:
-                  source = get(base+"/spaces/"+space+"/raw/"+sha+"/"+p).decode("utf-8")
-              except Exception:
-                  continue
-              lines = source.splitlines()
-              matches = [i for i,l in enumerate(lines) if re.search(r"spaces\.GPU|zero_gpu_duration|async_execution|Thread\(|copy_context|gr\.Request|request\.headers|X-HF|zerogpu|def get_task_list|def get_task_status",l,re.I)]
-              if matches:
-                  print("AUDIT_SOURCE",p)
-                  keep = sorted({j for i in matches for j in range(max(0,i-2),min(len(lines),i+3))})[:110]
-                  for i in keep:
-                      print("AUDIT_LINE",i+1,lines[i][:240])
-          print("READ_ONLY_COMPLETE", flush=True)
+                  src=req(hub+"/spaces/"+space+"/raw/"+sha+"/"+path)
+                  lines=src.splitlines()
+                  hits=[i for i,l in enumerate(lines) if re.search(r"spaces\.GPU|zero_gpu_duration|async_execution|Thread\(|copy_context|gr\.Request|request\.headers|X-HF|zerogpu|gpu_task",l,re.I)]
+                  print("CONTRACT_SOURCE",path,"lines",len(lines),"matches",len(hits))
+                  for i in sorted({j for x in hits for j in range(max(0,x-2),min(x+3,len(lines)))})[:80]:
+                      print("CONTRACT_LINE",i+1,lines[i][:200])
+              except urllib.error.HTTPError as e:
+                  print("CONTRACT_HTTP",path,e.code)
+              except Exception as e:
+                  print("CONTRACT_ERROR",path,type(e).__name__)
+          print("NO_GENERATION_REQUESTED")
           PY
